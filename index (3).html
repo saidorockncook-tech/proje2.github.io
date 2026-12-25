@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
+  <title>ROOT — Garson Paneli</title>
+  <style>
+    :root { --bg: #0e1014; --card: #171a21; --card-2: #1f242e; --text: #f5f6f8; --muted: #9aa3b2; --accent: #f59e0b; --ok: #10b981; --border: #2a303c; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); }
+    main { max-width: 640px; margin: 0 auto; padding: 16px; }
+    [hidden] { display: none !important; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 16px; padding: 14px; margin-bottom: 12px; }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: var(--card-2); color: var(--accent); font-weight: 600; }
+    .muted { color: var(--muted); font-size: 13px; }
+    button { border: 0; border-radius: 11px; padding: 9px 12px; font-weight: 600; cursor: pointer; font-size: 13px; }
+    button:disabled { opacity: 0.5; cursor: wait; }
+    input { width: 100%; margin-top: 8px; padding: 10px; border-radius: 11px; border: 1px solid var(--border); background: var(--card-2); color: var(--text); font-size: 16px; }
+    .btn-ok { background: var(--ok); color: #05261c; }
+    .btn-ghost { background: var(--card-2); color: var(--text); border: 1px solid var(--border); }
+    .order { border-left: 4px solid var(--accent); overflow-wrap: anywhere; }
+    .order.prep { border-left-color: #38bdf8; }
+    .order.done { border-left-color: var(--ok); opacity: 0.65; }
+    .flash { animation: flashIn 0.9s ease; }
+    @keyframes flashIn { 0% { background: #3b2a0d; } 100% { background: var(--card); } }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card row">
+      <div>
+        <strong style="letter-spacing:0.12em;">ROOT · GARSON EKRANI</strong>
+        <div class="muted" id="statusLine">Bağlanıyor…</div>
+      </div>
+      <div class="row" id="toolbar" style="gap:8px;" hidden>
+        <span class="pill" id="activeBadge">0 Aktif</span>
+        <button class="btn-ghost" id="refreshBtn">Yenile</button>
+        <button class="btn-ghost" id="logoutBtn">Çıkış</button>
+      </div>
+    </div>
+
+    <form class="card" id="loginForm" hidden>
+      <strong>Personel girişi</strong>
+      <input id="email" type="email" placeholder="E-posta" autocomplete="username" required />
+      <input id="password" type="password" placeholder="Şifre" autocomplete="current-password" required />
+      <button class="btn-ok" style="margin-top:10px;">Giriş yap</button>
+    </form>
+
+    <div id="ordersList"></div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script>
+    // Bu anahtar tarayıcıda görünebilir; güvenliği veritabanındaki RLS kuralları sağlar.
+    const SUPABASE_URL = "https://bjvywrdmlccjyfiwqrpe.supabase.co";
+    const SUPABASE_ANON_KEY = "sb_publishable_3l4-7muH4y5mgnUnFKhpbw_9XBcwTcS";
+
+    const $ = (id) => document.getElementById(id);
+    const LABELS = { new: "Yeni Sipariş", prep: "Hazırlanıyor", done: "Teslim" };
+
+    let sb = null, audioCtx = null, liveChannel = null, pollTimer = null;
+    let orders = [], knownIds = null, userId = null, loadSeq = 0;
+    const flashing = new Set();
+
+    function setStatusLine(text) { $("statusLine").textContent = text; }
+
+    function enableAudio() {
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        if (audioCtx.state === "suspended") audioCtx.resume();
+      } catch {}
+    }
+    document.addEventListener("click", enableAudio, { passive: true });
+
+    function beep() {
+      if (!audioCtx || audioCtx.state !== "running") return;
+      const osc = audioCtx.createOscillator(), gain = audioCtx.createGain();
+      osc.type = "triangle"; osc.frequency.value = 920; gain.gain.value = 0.16;
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(); osc.stop(audioCtx.currentTime + 0.22);
+    }
+
+    // Kullanıcı verisi her zaman textContent ile yazılır (XSS koruması).
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function formatTime(iso) {
+      return iso ? new Date(iso).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit" }) : "";
+    }
+
+    function announce(id) {
+      flashing.add(id);
+      setTimeout(() => flashing.delete(id), 1000);
+      beep();
+    }
+
+    async function refreshOrders() {
+      if (!userId) return;
+      const seq = ++loadSeq;
+      const query = () => sb.from("orders").select("*").order("created_at", { ascending: false });
+      try {
+        // Aktif siparişler, teslim edilenler yüzünden listeden düşmesin diye ayrı çekilir.
+        const [active, done] = await Promise.all([
+          query().neq("status", "done").limit(500),
+          query().eq("status", "done").limit(30),
+        ]);
+        if (seq !== loadSeq || !userId) return; // eski yanıtı yok say
+        const error = active.error || done.error;
+        if (error) throw error;
+
+        const next = [...active.data, ...done.data];
+        if (knownIds) next.filter(o => o.status === "new" && !knownIds.has(o.id)).forEach(o => announce(o.id));
+        knownIds = new Set([...(knownIds || []), ...next.map(o => o.id)]);
+        orders = next;
+        render();
+        setStatusLine("Güncel · " + formatTime(new Date().toISOString()) + " · Ses için ekrana bir kez dokun");
+      } catch (error) {
+        console.error(error);
+        setStatusLine("Siparişler okunamadı, tekrar denenecek");
+      }
+    }
+
+    async function setOrderStatus(id, status, button) {
+      button.disabled = true;
+      try {
+        const { data, error } = await sb.from("orders").update({ status }).eq("id", id).select("id");
+        if (error) throw error;
+        if (!data.length) throw new Error("Kayıt güncellenmedi (yetki yok veya silinmiş)");
+        await refreshOrders();
+      } catch (error) {
+        console.error(error);
+        alert("Durum değiştirilemedi: " + error.message);
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    function actionButton(label, className, order, status) {
+      const button = el("button", className, label);
+      button.addEventListener("click", () => setOrderStatus(order.id, status, button));
+      return button;
+    }
+
+    function orderCard(o) {
+      const status = Object.hasOwn(LABELS, o.status) ? o.status : "new";
+      const card = el("div", `card order ${status}${flashing.has(o.id) ? " flash" : ""}`);
+
+      const head = el("div", "row");
+      head.append(el("strong", "", `${o.table_name ?? "Masa ?"} · ${formatTime(o.created_at)}`), el("span", "pill", LABELS[status]));
+
+      const items = Array.isArray(o.items) ? o.items : [];
+      const body = el("div", "", items.map(i => `${i?.qty ?? "?"}x ${i?.name ?? "?"}`).join(", ") + " · ");
+      body.style.margin = "8px 0";
+      body.append(el("strong", "", `${o.total ?? "?"} TL`));
+      card.append(head, body);
+
+      if (o.note) {
+        const note = el("div", "muted", "Not: " + o.note);
+        note.style.marginBottom = "8px";
+        card.append(note);
+      }
+
+      if (status !== "done") {
+        const actions = el("div", "row");
+        actions.style.justifyContent = "flex-start";
+        if (status === "new") actions.append(actionButton("Hazırlanıyor", "btn-ghost", o, "prep"));
+        actions.append(actionButton("Teslim Edildi", "btn-ok", o, "done"));
+        card.append(actions);
+      }
+      return card;
+    }
+
+    function render() {
+      $("activeBadge").textContent = `${orders.filter(o => o.status !== "done").length} Aktif`;
+      const list = $("ordersList");
+      if (!orders.length) list.replaceChildren(el("div", "card muted", "Henüz sipariş yok."));
+      else list.replaceChildren(...orders.map(orderCard));
+    }
+
+    function start(id) {
+      if (userId === id) return;
+      stop();
+      userId = id;
+      $("loginForm").hidden = true;
+      $("toolbar").hidden = false;
+      liveChannel = sb.channel("root-orders-live")
+        // Her değişiklikte listeyi veritabanından yeniden oku: tek doğru kaynak orası.
+        .on("postgres_changes", { event: "*", schema: "public", table: "orders" }, refreshOrders)
+        .subscribe((state) => {
+          if (state === "SUBSCRIBED") refreshOrders();
+          else if (state === "CHANNEL_ERROR" || state === "TIMED_OUT") setStatusLine("Canlı bağlantı koptu · 20 sn'de bir yoklanıyor");
+        });
+      pollTimer = setInterval(refreshOrders, 20000);
+      refreshOrders();
+    }
+
+    function stop() {
+      if (liveChannel) sb.removeChannel(liveChannel);
+      clearInterval(pollTimer);
+      liveChannel = null; userId = null; knownIds = null; orders = [];
+      $("ordersList").replaceChildren();
+      $("toolbar").hidden = true;
+    }
+
+    function init() {
+      if (!window.supabase) {
+        setStatusLine("Supabase kütüphanesi yüklenemedi. İnterneti kontrol edip sayfayı yenile.");
+        return;
+      }
+      sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+      // Oturum tarayıcıda saklanır; F5 sonrası otomatik devam eder.
+      sb.auth.onAuthStateChange((_event, session) => {
+        // Supabase çağrıları bu geri çağrının dışında yapılmalı (kilitlenmeyi önler).
+        setTimeout(() => {
+          if (session) start(session.user.id);
+          else { stop(); $("loginForm").hidden = false; setStatusLine("Giriş gerekli"); }
+        }, 0);
+      });
+
+      $("loginForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        enableAudio();
+        const { error } = await sb.auth.signInWithPassword({ email: $("email").value.trim(), password: $("password").value });
+        $("password").value = "";
+        if (error) setStatusLine("Giriş başarısız: " + error.message);
+      });
+      $("logoutBtn").addEventListener("click", () => sb.auth.signOut());
+      $("refreshBtn").addEventListener("click", refreshOrders);
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshOrders(); });
+    }
+
+    init();
+  </script>
+</body>
+</html>
